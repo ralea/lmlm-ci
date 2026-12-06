@@ -53,7 +53,7 @@ workflows:
           sudo netbird up "${UP_ARGS[@]}"
 
           # Wait briefly for NetBird peer/route convergence
-          for i in $(seq 1 15); do
+          for i in $(seq 1 30); do
             if netbird status 2>/dev/null | grep -qi "Connected"; then
               break
             fi
