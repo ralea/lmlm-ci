@@ -82,6 +82,10 @@ workflows:
           assert (major, minor) >= (1, 4), f"Expected swift-transformers >= 1.4.0, got {ver}"
           '
 
+      - name: Install Metal Toolchain
+        script: |
+          xcodebuild -downloadComponent MetalToolchain
+          
       - name: Build and run lmlm-selftest
         script: |
           set -euo pipefail
