@@ -10,7 +10,7 @@ workflows:
         # Create this group in Codemagic -> App Settings -> Environment variables
         # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL
         # (and optionally NETBIRD_MANAGEMENT_URL if self-hosted).
-        - lmlm_netbird
+        - lmlm-netbird
       vars:
         LMLM_BRANCH: "main"
         NETBIRD_VERSION: "0.84.1"
