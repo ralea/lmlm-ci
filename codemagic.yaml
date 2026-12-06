@@ -54,7 +54,7 @@ workflows:
 
           # Wait briefly for NetBird peer/route convergence
           for i in $(seq 1 30); do
-            if netbird status 2>/dev/null | grep -qi "Connected"; then
+            if netbird status 2>/dev/null | grep -Eq 'Peers count: [1-9][0-9]*/[1-9][0-9]* Connected'; then
               break
             fi
             sleep 2
