@@ -6,26 +6,69 @@ workflows:
     max_build_duration: 60
     environment:
       xcode: latest
+      groups:
+        # Create this group in Codemagic -> App Settings -> Environment variables
+        # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL
+        # (and optionally NETBIRD_MANAGEMENT_URL if self-hosted).
+        - lmlm_netbird
+      vars:
+        LMLM_BRANCH: "main"
+        NETBIRD_VERSION: "0.84.1"
     cache:
       cache_paths:
         - $HOME/Library/Caches/org.swift.swiftpm
-    # Trigger automatically only on release tags (v*) to conserve free monthly minutes.
-    # Builds on `main` or any branch can be started manually in Codemagic UI or via REST API.
-    triggering:
-      events:
-        - tag
-      tag_patterns:
-        - pattern: 'v*'
-          include: true
-      cancel_previous_builds: true
+    # Intentionally no `triggering:` block so a public launcher repo can NEVER be
+    # triggered by external PRs. Start builds manually in Codemagic UI or via API.
     scripts:
       - name: Print macOS and Swift toolchain info
         script: |
           uname -a
           xcodebuild -version
           swift --version
-      - name: Resolve SwiftPM dependencies and verify swift-transformers version
+
+      - name: Clone lmlm over NetBird and disconnect immediately
         script: |
+          set -euo pipefail
+
+          cleanup() {
+            echo "Disconnecting NetBird..."
+            sudo netbird down || true
+            sudo netbird service stop || true
+          }
+          trap cleanup EXIT
+
+          echo "Downloading NetBird v${NETBIRD_VERSION} (darwin/arm64)..."
+          curl -fsSL "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_darwin_arm64.tar.gz" -o /tmp/netbird.tar.gz
+          tar -xzf /tmp/netbird.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/netbird /usr/local/bin/netbird
+          rm -f /tmp/netbird /tmp/netbird.tar.gz
+
+          sudo netbird service install || true
+          sudo netbird service start
+
+          UP_ARGS=(--setup-key "$NETBIRD_SETUP_KEY" --hostname "codemagic-${CM_BUILD_ID:-build}")
+          if [ -n "${NETBIRD_MANAGEMENT_URL:-}" ]; then
+            UP_ARGS+=(--management-url "$NETBIRD_MANAGEMENT_URL")
+          fi
+          sudo netbird up "${UP_ARGS[@]}"
+
+          # Wait briefly for NetBird peer/route convergence
+          for i in $(seq 1 15); do
+            if netbird status 2>/dev/null | grep -qi "Connected"; then
+              break
+            fi
+            sleep 2
+          done
+          netbird status
+
+          echo "Cloning branch '${LMLM_BRANCH}'..."
+          git clone --depth 1 --branch "$LMLM_BRANCH" "$LMLM_GIT_URL" "$CM_BUILD_DIR/lmlm-src"
+          git -C "$CM_BUILD_DIR/lmlm-src" log -n 1 --oneline
+
+      - name: Resolve SwiftPM dependencies and verify swift-transformers >= 1.4.0
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/lmlm-src"
           swift package resolve
           python3 -c '
           import json
@@ -38,15 +81,22 @@ workflows:
           major, minor = [int(x) for x in ver.split(".")[:2]]
           assert (major, minor) >= (1, 4), f"Expected swift-transformers >= 1.4.0, got {ver}"
           '
+
       - name: Build and run lmlm-selftest
         script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/lmlm-src"
           swift build -c release --product lmlm-selftest
           BIN_DIR=$(swift build -c release --show-bin-path)
           "$BIN_DIR/lmlm-selftest"
+
       - name: Build portable Apple Silicon release kit
         script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/lmlm-src"
           bash scripts/build-portable-kit.sh
           ls -lh dist/lmlm-portable/ dist/lmlm-portable.tar.gz
+
     artifacts:
-      - dist/lmlm-portable.tar.gz
-      - Package.resolved
+      - lmlm-src/dist/lmlm-portable.tar.gz
+      - lmlm-src/Package.resolved
