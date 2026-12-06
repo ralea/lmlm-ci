@@ -1,0 +1,52 @@
+workflows:
+  lmlm-macos-release:
+    name: lmLM macOS Apple Silicon Release
+    # mac_mini_m2 is included in the Codemagic free personal tier (500 min/month).
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/org.swift.swiftpm
+    # Trigger automatically only on release tags (v*) to conserve free monthly minutes.
+    # Builds on `main` or any branch can be started manually in Codemagic UI or via REST API.
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: 'v*'
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Print macOS and Swift toolchain info
+        script: |
+          uname -a
+          xcodebuild -version
+          swift --version
+      - name: Resolve SwiftPM dependencies and verify swift-transformers version
+        script: |
+          swift package resolve
+          python3 -c '
+          import json
+          with open("Package.resolved") as f:
+              pins = json.load(f)["pins"]
+          st = [p for p in pins if p["identity"] == "swift-transformers"]
+          assert st, "swift-transformers missing from Package.resolved"
+          ver = st[0]["state"].get("version", "")
+          print("Resolved swift-transformers:", ver)
+          major, minor = [int(x) for x in ver.split(".")[:2]]
+          assert (major, minor) >= (1, 4), f"Expected swift-transformers >= 1.4.0, got {ver}"
+          '
+      - name: Build and run lmlm-selftest
+        script: |
+          swift build -c release --product lmlm-selftest
+          BIN_DIR=$(swift build -c release --show-bin-path)
+          "$BIN_DIR/lmlm-selftest"
+      - name: Build portable Apple Silicon release kit
+        script: |
+          bash scripts/build-portable-kit.sh
+          ls -lh dist/lmlm-portable/ dist/lmlm-portable.tar.gz
+    artifacts:
+      - dist/lmlm-portable.tar.gz
+      - Package.resolved
