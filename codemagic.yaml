@@ -8,8 +8,6 @@ workflows:
       xcode: latest
       groups:
         # Create this group in Codemagic -> App Settings -> Environment variables
-        # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL
-        # (and optionally NETBIRD_MANAGEMENT_URL if self-hosted).
         # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL,
         # GITLAB_PROJECT_ID, GITLAB_PACKAGE_TOKEN
         # (and optionally NETBIRD_MANAGEMENT_URL, GITLAB_URL).
@@ -103,9 +101,6 @@ workflows:
           bash scripts/build-portable-kit.sh
           ls -lh dist/lmlm-portable/ dist/lmlm-portable.tar.gz
 
-    artifacts:
-      - lmlm-src/dist/lmlm-portable.tar.gz
-      - lmlm-src/Package.resolved
       - name: Upload portable kit to GitLab Package Registry over NetBird
         script: |
           set -euo pipefail
