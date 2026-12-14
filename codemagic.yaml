@@ -115,10 +115,6 @@ workflows:
 
           cd "$CM_BUILD_DIR/lmlm-src"
 
-          # Generate SHA-256 checksums for uploaded artifacts
-          (cd dist && shasum -a 256 lmlm-portable.tar.gz) > dist/SHA256SUMS
-          shasum -a 256 Package.resolved >> dist/SHA256SUMS
-
           # Derive GitLab base URL from LMLM_GIT_URL unless GITLAB_URL is explicitly set
           GITLAB_BASE_URL="${GITLAB_URL:-$(python3 -c '
           import os
@@ -130,16 +126,24 @@ workflows:
           ')}"
           GITLAB_BASE_URL="${GITLAB_BASE_URL%/}"
 
-          # Build a GitLab-valid package version (tag if exact match, else <branch>-<UTC timestamp>-<short sha>)
+          # Build a GitLab-valid package version with Codemagic's sequential build index
+          # (tag if exact match: <tag>-b<index>, else <branch>-b<index>-<short sha>)
+          BUILD_INDEX="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-0}}"
           PKG_NAME="lmlm-macos-arm64"
           SHORT_SHA=$(git rev-parse --short HEAD)
           EXACT_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
           if [ -n "$EXACT_TAG" ]; then
-            RAW_VERSION="$EXACT_TAG"
+            RAW_VERSION="${EXACT_TAG}-b${BUILD_INDEX}"
           else
-            RAW_VERSION="${LMLM_BRANCH}-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
+            RAW_VERSION="${LMLM_BRANCH}-b${BUILD_INDEX}-${SHORT_SHA}"
           fi
           PKG_VERSION=$(echo "$RAW_VERSION" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/\.{2,}/./g; s/^[-.]+//; s/[-.]+$//')
+          TARBALL_NAME="lmlm-portable-${PKG_VERSION}.tar.gz"
+
+          # Generate SHA-256 checksums matching the uploaded artifact filenames
+          cp dist/lmlm-portable.tar.gz "dist/${TARBALL_NAME}"
+          (cd dist && shasum -a 256 "${TARBALL_NAME}") > dist/SHA256SUMS
+          shasum -a 256 Package.resolved >> dist/SHA256SUMS
 
           echo "Reconnecting NetBird for GitLab upload..."
           sudo netbird service start
@@ -168,7 +172,7 @@ workflows:
             echo ""
           }
 
-          upload_pkg_file "dist/lmlm-portable.tar.gz" "lmlm-portable.tar.gz"
+          upload_pkg_file "dist/${TARBALL_NAME}" "${TARBALL_NAME}"
           upload_pkg_file "Package.resolved" "Package.resolved"
           upload_pkg_file "dist/SHA256SUMS" "SHA256SUMS"
 
