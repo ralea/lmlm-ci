@@ -10,6 +10,9 @@ workflows:
         # Create this group in Codemagic -> App Settings -> Environment variables
         # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL
         # (and optionally NETBIRD_MANAGEMENT_URL if self-hosted).
+        # with Secure variables: NETBIRD_SETUP_KEY, LMLM_GIT_URL,
+        # GITLAB_PROJECT_ID, GITLAB_PACKAGE_TOKEN
+        # (and optionally NETBIRD_MANAGEMENT_URL, GITLAB_URL).
         - lmlm-netbird
       vars:
         LMLM_BRANCH: "main"
@@ -81,7 +84,6 @@ workflows:
           major, minor = [int(x) for x in ver.split(".")[:2]]
           assert (major, minor) >= (1, 4), f"Expected swift-transformers >= 1.4.0, got {ver}"
           '
-
       - name: Install Metal Toolchain
         script: |
           xcodebuild -downloadComponent MetalToolchain
@@ -104,3 +106,75 @@ workflows:
     artifacts:
       - lmlm-src/dist/lmlm-portable.tar.gz
       - lmlm-src/Package.resolved
+      - name: Upload portable kit to GitLab Package Registry over NetBird
+        script: |
+          set -euo pipefail
+
+          cleanup() {
+            echo "Disconnecting NetBird and cleaning build directory..."
+            sudo netbird down || true
+            sudo netbird service stop || true
+            rm -rf "$CM_BUILD_DIR/lmlm-src" || true
+          }
+          trap cleanup EXIT
+
+          cd "$CM_BUILD_DIR/lmlm-src"
+
+          # Generate SHA-256 checksums for uploaded artifacts
+          (cd dist && shasum -a 256 lmlm-portable.tar.gz) > dist/SHA256SUMS
+          shasum -a 256 Package.resolved >> dist/SHA256SUMS
+
+          # Derive GitLab base URL from LMLM_GIT_URL unless GITLAB_URL is explicitly set
+          GITLAB_BASE_URL="${GITLAB_URL:-$(python3 -c '
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["LMLM_GIT_URL"])
+          assert u.scheme in ("http", "https") and u.hostname, "LMLM_GIT_URL must be http(s) or set GITLAB_URL"
+          port = f":{u.port}" if u.port else ""
+          print(f"{u.scheme}://{u.hostname}{port}")
+          ')}"
+          GITLAB_BASE_URL="${GITLAB_BASE_URL%/}"
+
+          # Build a GitLab-valid package version (tag if exact match, else <branch>-<UTC timestamp>-<short sha>)
+          PKG_NAME="lmlm-macos-arm64"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          EXACT_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+          if [ -n "$EXACT_TAG" ]; then
+            RAW_VERSION="$EXACT_TAG"
+          else
+            RAW_VERSION="${LMLM_BRANCH}-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
+          fi
+          PKG_VERSION=$(echo "$RAW_VERSION" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/\.{2,}/./g; s/^[-.]+//; s/[-.]+$//')
+
+          echo "Reconnecting NetBird for GitLab upload..."
+          sudo netbird service start
+
+          UP_ARGS=(--setup-key "$NETBIRD_SETUP_KEY" --hostname "codemagic-${CM_BUILD_ID:-build}")
+          if [ -n "${NETBIRD_MANAGEMENT_URL:-}" ]; then
+            UP_ARGS+=(--management-url "$NETBIRD_MANAGEMENT_URL")
+          fi
+          sudo netbird up "${UP_ARGS[@]}"
+
+          for i in $(seq 1 30); do
+            if netbird status 2>/dev/null | grep -Eq 'Peers count: [1-9][0-9]*/[1-9][0-9]* Connected'; then
+              break
+            fi
+            sleep 2
+          done
+
+          upload_pkg_file() {
+            local src_path="$1"
+            local dest_name="$2"
+            echo "Uploading ${dest_name} to ${PKG_NAME}/${PKG_VERSION}..."
+            curl --fail-with-body -sS --location \
+              --header "DEPLOY-TOKEN: ${GITLAB_PACKAGE_TOKEN}" \
+              --upload-file "$src_path" \
+              "${GITLAB_BASE_URL}/api/v4/projects/${GITLAB_PROJECT_ID}/packages/generic/${PKG_NAME}/${PKG_VERSION}/${dest_name}"
+            echo ""
+          }
+
+          upload_pkg_file "dist/lmlm-portable.tar.gz" "lmlm-portable.tar.gz"
+          upload_pkg_file "Package.resolved" "Package.resolved"
+          upload_pkg_file "dist/SHA256SUMS" "SHA256SUMS"
+
+          echo "Upload complete: GitLab project ${GITLAB_PROJECT_ID} -> Package Registry -> ${PKG_NAME} (${PKG_VERSION})"
