@@ -1,0 +1,254 @@
+name: lmLM macOS Apple Silicon Release
+
+# Manual trigger only so a public launcher repo can NEVER be triggered by external PRs.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "lmlm Git branch or tag to build"
+        required: false
+        default: "main"
+        type: string
+      cache_build:
+        description: "Cache .build/ between runs (ONLY enable on a PRIVATE repo)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: lmlm-macos-release
+  cancel-in-progress: false
+
+env:
+  NETBIRD_VERSION: "0.84.1"
+
+jobs:
+  build-and-upload:
+    name: Build macOS arm64 & Upload to GitLab
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Print macOS and Swift toolchain info
+        id: info
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          xcodebuild -version
+          swift --version
+          XCODE_VER=$(xcodebuild -version | tr '\n' '-' | sed -E 's/[^a-zA-Z0-9._-]+/-/g')
+          echo "xcode_key=${XCODE_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache open-source SwiftPM downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-downloads-${{ runner.os }}-${{ steps.info.outputs.xcode_key }}
+          restore-keys: |
+            swiftpm-downloads-${{ runner.os }}-
+
+      - name: Clone lmlm over NetBird and disconnect immediately
+        id: clone
+        shell: bash
+        env:
+          NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
+          NETBIRD_MANAGEMENT_URL: ${{ secrets.NETBIRD_MANAGEMENT_URL }}
+          LMLM_GIT_URL: ${{ secrets.LMLM_GIT_URL }}
+          LMLM_BRANCH: ${{ inputs.branch || 'main' }}
+        run: |
+          set -euo pipefail
+
+          cleanup() {
+            echo "Disconnecting NetBird..."
+            sudo netbird down || true
+            sudo netbird service stop || true
+          }
+          trap cleanup EXIT
+
+          echo "Downloading NetBird v${NETBIRD_VERSION} (darwin/arm64)..."
+          curl -fsSL "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_darwin_arm64.tar.gz" -o /tmp/netbird.tar.gz
+          tar -xzf /tmp/netbird.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/netbird /usr/local/bin/netbird
+          rm -f /tmp/netbird /tmp/netbird.tar.gz
+
+          sudo netbird service install || true
+          sudo netbird service start
+
+          UP_ARGS=(--setup-key "$NETBIRD_SETUP_KEY" --hostname "gha-${GITHUB_RUN_ID:-build}")
+          if [ -n "${NETBIRD_MANAGEMENT_URL:-}" ]; then
+            UP_ARGS+=(--management-url "$NETBIRD_MANAGEMENT_URL")
+          fi
+          sudo netbird up "${UP_ARGS[@]}"
+
+          CONNECTED=0
+          for i in $(seq 1 30); do
+            if netbird status 2>/dev/null | grep -Eq 'Peers count: [1-9][0-9]*/[1-9][0-9]* Connected'; then
+              CONNECTED=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$CONNECTED" -ne 1 ]; then
+            echo "ERROR: NetBird failed to connect to peers within 60s." >&2
+            exit 1
+          fi
+          echo "NetBird connected."
+
+          SRC_DIR="${RUNNER_TEMP}/lmlm-src"
+          rm -rf "$SRC_DIR"
+          echo "Cloning ref '${LMLM_BRANCH}'..."
+          git clone --depth 1 --branch "$LMLM_BRANCH" "$LMLM_GIT_URL" "$SRC_DIR"
+          SHORT_SHA=$(git -C "$SRC_DIR" rev-parse --short HEAD)
+          echo "Checked out commit: ${SHORT_SHA}"
+          RESOLVED_HASH=$(shasum -a 256 "$SRC_DIR/Package.resolved" | awk '{print $1}')
+          echo "resolved_hash=${RESOLVED_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Swift .build directory (private repos only)
+        if: ${{ inputs.cache_build }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lmlm-src/.build
+          key: lmlm-build-${{ steps.info.outputs.xcode_key }}-${{ steps.clone.outputs.resolved_hash }}
+          restore-keys: |
+            lmlm-build-${{ steps.info.outputs.xcode_key }}-
+
+      - name: Resolve SwiftPM dependencies and verify swift-transformers >= 1.4.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/lmlm-src"
+          swift package resolve
+          python3 -c '
+          import json
+          with open("Package.resolved") as f:
+              pins = json.load(f)["pins"]
+          st = [p for p in pins if p["identity"] == "swift-transformers"]
+          assert st, "swift-transformers missing from Package.resolved"
+          ver = st[0]["state"].get("version", "")
+          print("Resolved swift-transformers:", ver)
+          major, minor = [int(x) for x in ver.split(".")[:2]]
+          assert (major, minor) >= (1, 4), f"Expected swift-transformers >= 1.4.0, got {ver}"
+          '
+
+      - name: Ensure Metal Toolchain is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          else
+            xcrun metal --version
+          fi
+
+      - name: Build and run lmlm-selftest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/lmlm-src"
+          swift build -c release --product lmlm-selftest
+          BIN_DIR=$(swift build -c release --show-bin-path)
+          "$BIN_DIR/lmlm-selftest"
+
+      - name: Build portable Apple Silicon release kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/lmlm-src"
+          bash scripts/build-portable-kit.sh
+          ls -lh dist/lmlm-portable.tar.gz
+
+      - name: Upload portable kit to GitLab Package Registry over NetBird
+        shell: bash
+        env:
+          NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
+          NETBIRD_MANAGEMENT_URL: ${{ secrets.NETBIRD_MANAGEMENT_URL }}
+          LMLM_GIT_URL: ${{ secrets.LMLM_GIT_URL }}
+          GITLAB_URL: ${{ secrets.GITLAB_URL }}
+          GITLAB_PROJECT_ID: ${{ secrets.GITLAB_PROJECT_ID }}
+          GITLAB_PACKAGE_TOKEN: ${{ secrets.GITLAB_PACKAGE_TOKEN }}
+          LMLM_BRANCH: ${{ inputs.branch || 'main' }}
+          CACHE_BUILD: ${{ inputs.cache_build }}
+        run: |
+          set -euo pipefail
+          SRC_DIR="${RUNNER_TEMP}/lmlm-src"
+
+          cleanup() {
+            echo "Disconnecting NetBird and cleaning source directory..."
+            sudo netbird down || true
+            sudo netbird service stop || true
+            if [ "${CACHE_BUILD:-false}" = "true" ]; then
+              find "$SRC_DIR" -mindepth 1 -maxdepth 1 ! -name '.build' -exec rm -rf {} + || true
+            else
+              rm -rf "$SRC_DIR" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          cd "$SRC_DIR"
+
+          GITLAB_BASE_URL="${GITLAB_URL:-$(python3 -c '
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["LMLM_GIT_URL"])
+          assert u.scheme in ("http", "https") and u.hostname, "LMLM_GIT_URL must be http(s) or set GITLAB_URL"
+          port = f":{u.port}" if u.port else ""
+          print(f"{u.scheme}://{u.hostname}{port}")
+          ')}"
+          GITLAB_BASE_URL="${GITLAB_BASE_URL%/}"
+          echo "::add-mask::${GITLAB_BASE_URL}"
+
+          BUILD_INDEX="${GITHUB_RUN_NUMBER:-0}"
+          PKG_NAME="lmlm-macos-arm64"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          EXACT_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+          if [ -n "$EXACT_TAG" ]; then
+            RAW_VERSION="${EXACT_TAG}-b${BUILD_INDEX}"
+          else
+            RAW_VERSION="${LMLM_BRANCH}-b${BUILD_INDEX}-${SHORT_SHA}"
+          fi
+          PKG_VERSION=$(echo "$RAW_VERSION" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/\.{2,}/./g; s/^[-.]+//; s/[-.]+$//')
+          TARBALL_NAME="lmlm-portable-${PKG_VERSION}.tar.gz"
+
+          cp dist/lmlm-portable.tar.gz "dist/${TARBALL_NAME}"
+          (cd dist && shasum -a 256 "${TARBALL_NAME}") > dist/SHA256SUMS
+          shasum -a 256 Package.resolved >> dist/SHA256SUMS
+
+          echo "Reconnecting NetBird for GitLab upload..."
+          sudo netbird service start
+
+          UP_ARGS=(--setup-key "$NETBIRD_SETUP_KEY" --hostname "gha-${GITHUB_RUN_ID:-build}")
+          if [ -n "${NETBIRD_MANAGEMENT_URL:-}" ]; then
+            UP_ARGS+=(--management-url "$NETBIRD_MANAGEMENT_URL")
+          fi
+          sudo netbird up "${UP_ARGS[@]}"
+
+          CONNECTED=0
+          for i in $(seq 1 30); do
+            if netbird status 2>/dev/null | grep -Eq 'Peers count: [1-9][0-9]*/[1-9][0-9]* Connected'; then
+              CONNECTED=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$CONNECTED" -ne 1 ]; then
+            echo "ERROR: NetBird failed to reconnect for upload within 60s." >&2
+            exit 1
+          fi
+
+          upload_pkg_file() {
+            local src_path="$1"
+            local dest_name="$2"
+            echo "Uploading ${dest_name} to ${PKG_NAME}/${PKG_VERSION}..."
+            curl --fail-with-body -sS --location \
+              --header "DEPLOY-TOKEN: ${GITLAB_PACKAGE_TOKEN}" \
+              --upload-file "$src_path" \
+              "${GITLAB_BASE_URL}/api/v4/projects/${GITLAB_PROJECT_ID}/packages/generic/${PKG_NAME}/${PKG_VERSION}/${dest_name}"
+            echo ""
+          }
+
+          upload_pkg_file "dist/${TARBALL_NAME}" "${TARBALL_NAME}"
+          upload_pkg_file "Package.resolved" "Package.resolved"
+          upload_pkg_file "dist/SHA256SUMS" "SHA256SUMS"
+
+          echo "Upload complete: Package Registry -> ${PKG_NAME} (${PKG_VERSION})"
