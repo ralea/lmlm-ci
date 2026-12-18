@@ -243,6 +243,7 @@ jobs:
             echo "Uploading ${dest_name} to ${PKG_NAME}/${PKG_VERSION}..."
             curl --fail-with-body -sS --location \
               --header "DEPLOY-TOKEN: ${GITLAB_PACKAGE_TOKEN}" \
+              --header "Content-Type: application/octet-stream" \
               --upload-file "$src_path" \
               "${GITLAB_BASE_URL}/api/v4/projects/${GITLAB_PROJECT_ID}/packages/generic/${PKG_NAME}/${PKG_VERSION}/${dest_name}"
             echo ""
