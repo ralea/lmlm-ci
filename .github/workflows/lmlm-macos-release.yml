@@ -9,10 +9,10 @@ on:
         required: false
         default: "main"
         type: string
-      cache_build:
-        description: "Cache .build/ between runs (ONLY enable on a PRIVATE repo)"
+      cache_deps:
+        description: "Cache compiled open-source dependencies in .build/ (all lmLM targets scrubbed before save)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -102,17 +102,17 @@ jobs:
           git clone --depth 1 --branch "$LMLM_BRANCH" "$LMLM_GIT_URL" "$SRC_DIR"
           SHORT_SHA=$(git -C "$SRC_DIR" rev-parse --short HEAD)
           echo "Checked out commit: ${SHORT_SHA}"
-          RESOLVED_HASH=$(shasum -a 256 "$SRC_DIR/Package.resolved" | awk '{print $1}')
-          echo "resolved_hash=${RESOLVED_HASH}" >> "$GITHUB_OUTPUT"
+          DEPS_HASH=$(cat "$SRC_DIR/Package.swift" "$SRC_DIR/Package.resolved" | shasum -a 256 | awk '{print $1}')
+          echo "deps_hash=${DEPS_HASH}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Swift .build directory (private repos only)
-        if: ${{ inputs.cache_build }}
+      - name: Cache compiled open-source dependencies (.build)
+        if: ${{ inputs.cache_deps }}
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/lmlm-src/.build
-          key: lmlm-build-${{ steps.info.outputs.xcode_key }}-${{ steps.clone.outputs.resolved_hash }}
+          key: lmlm-deps-build-${{ steps.info.outputs.xcode_key }}-${{ steps.clone.outputs.deps_hash }}
           restore-keys: |
-            lmlm-build-${{ steps.info.outputs.xcode_key }}-
+            lmlm-deps-build-${{ steps.info.outputs.xcode_key }}-
 
       - name: Resolve SwiftPM dependencies and verify swift-transformers >= 1.4.0
         shell: bash
@@ -169,16 +169,20 @@ jobs:
           GITLAB_PROJECT_ID: ${{ secrets.GITLAB_PROJECT_ID }}
           GITLAB_PACKAGE_TOKEN: ${{ secrets.GITLAB_PACKAGE_TOKEN }}
           LMLM_BRANCH: ${{ inputs.branch || 'main' }}
-          CACHE_BUILD: ${{ inputs.cache_build }}
+          CACHE_DEPS: ${{ inputs.cache_deps }}
         run: |
           set -euo pipefail
           SRC_DIR="${RUNNER_TEMP}/lmlm-src"
 
           cleanup() {
-            echo "Disconnecting NetBird and cleaning source directory..."
+            echo "Disconnecting NetBird and scrubbing lmLM sources and build outputs..."
             sudo netbird down || true
             sudo netbird service stop || true
-            if [ "${CACHE_BUILD:-false}" = "true" ]; then
+            if [ "${CACHE_DEPS:-false}" = "true" ]; then
+              # Remove all lmLM target outputs (.o, .swiftmodule, .build dirs, binaries, dSYMs, index)
+              # so zero compiled lmLM code is saved in GitHub Actions cache, leaving only open-source deps.
+              find "$SRC_DIR/.build" \( -iname 'lmlm*' -o -iname '*selftest*' \) -prune -exec rm -rf {} + 2>/dev/null || true
+              find "$SRC_DIR/.build" -maxdepth 2 -name 'index' -type d -prune -exec rm -rf {} + 2>/dev/null || true
               find "$SRC_DIR" -mindepth 1 -maxdepth 1 ! -name '.build' -exec rm -rf {} + || true
             else
               rm -rf "$SRC_DIR" || true
